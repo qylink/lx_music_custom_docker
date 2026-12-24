@@ -12,7 +12,31 @@ const ENDPOINTS = {
   songUrl: 'https://music.163.com/api/song/enhance/player/url',
 };
 
-function buildHeaders(extra = {}) {
+/**
+ * 解析 MUSIC_U 令牌池。
+ * 支持多个 token，用 `||` 或 `,` 分隔（与内置音源 netease-official.js 保持一致）。
+ * 之前这里直接把整串当成单个 cookie 发出去，多 token 配置下 Cookie 头是坏的。
+ */
+function parseMusicUPool(raw) {
+  return String(raw || '')
+    .split(/[||,]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+// 网易云鉴权失败（token 过期/被踢）时返回的 code
+const AUTH_CODES = new Set([301, 400, 401, 403, -400]);
+
+function isAuthFailure(json, status) {
+  if (status === 401 || status === 403) return true;
+  const code = json && json.code;
+  return code !== undefined && AUTH_CODES.has(Number(code));
+}
+
+// 令牌池轮询游标：哪个 token 最近一次成功就接着用它
+let _poolIdx = 0;
+
+function buildHeaders(token, extra = {}) {
   const headers = {
     'User-Agent': config.neteaseUserAgent,
     Accept: 'application/json, text/plain, */*',
@@ -21,7 +45,7 @@ function buildHeaders(extra = {}) {
     Origin: 'https://music.163.com',
     'Content-Type': 'application/x-www-form-urlencoded',
   };
-  if (config.neteaseMusicU) headers.Cookie = `MUSIC_U=${config.neteaseMusicU}`;
+  if (token) headers.Cookie = `MUSIC_U=${token}`;
   Object.assign(headers, extra);
   return headers;
 }
@@ -32,10 +56,10 @@ async function getPlaylist(id, onProgress) {
 
   onProgress({ phase: 'meta', percent: 5, message: '解析歌单元数据...' });
 
-  async function fetchDetail(url, n) {
+  async function fetchDetail(url, n, token) {
     const payload = new URLSearchParams({ id: String(id), n: String(n) }).toString();
     const res = await axios.post(url, payload, {
-      headers: buildHeaders(),
+      headers: buildHeaders(token),
       timeout: 20000,
       responseType: 'arraybuffer',
       validateStatus: () => true,
@@ -43,15 +67,15 @@ async function getPlaylist(id, onProgress) {
     const buf = Buffer.from(res.data);
     let text;
     try { text = iconv.decode(buf, 'utf8'); } catch (e) { text = buf.toString('utf8'); }
-    try { return JSON.parse(text); } catch (e) {
+    try { return { json: JSON.parse(text), status: res.status }; } catch (e) {
       throw new Error(`netease response not valid json (status=${res.status})`);
     }
   }
 
-  async function fetchSongDetail(ids) {
+  async function fetchSongDetail(ids, token) {
     const payload = new URLSearchParams({ c: JSON.stringify(ids.map((i) => ({ id: i }))) }).toString();
     const res = await axios.post(ENDPOINTS.songDetail, payload, {
-      headers: buildHeaders(),
+      headers: buildHeaders(token),
       timeout: 30000,
       responseType: 'arraybuffer',
       validateStatus: () => true,
@@ -59,13 +83,39 @@ async function getPlaylist(id, onProgress) {
     const buf = Buffer.from(res.data);
     let text;
     try { text = iconv.decode(buf, 'utf8'); } catch (e) { text = buf.toString('utf8'); }
-    try { return JSON.parse(text); } catch (e) { return null; }
+    try { return { json: JSON.parse(text), status: res.status }; } catch (e) { return null; }
+  }
+
+  /**
+   * 依次尝试令牌池中的 token；某个 token 鉴权失败就换下一个。
+   * 所有 token 都试完后，最后用「不带 cookie」再试一次 —— 公开歌单本来就不需要登录，
+   * 这样即使所有 token 过期，公开歌单依然能导入。
+   */
+  async function fetchWithPool(fn, label) {
+    const pool = parseMusicUPool(config.neteaseMusicU);
+    const tries = pool.length + 1; // 最后一轮不带 cookie
+    let lastJson = null;
+    for (let i = 0; i < tries; i++) {
+      const token = i < pool.length ? pool[(_poolIdx + i) % pool.length] : '';
+      const res = await fn(token);
+      const json = res && res.json;
+      if (json && !isAuthFailure(json, res.status)) {
+        if (pool.length) _poolIdx = (_poolIdx + i) % pool.length;
+        return json;
+      }
+      lastJson = json;
+      logger.warn(
+        `[netease] ${label} auth failed (code=${json && json.code}) with token#${i + 1}/${pool.length}` +
+        (i + 1 < tries ? ', trying next' : ', retrying anonymously'),
+      );
+    }
+    return lastJson;
   }
 
   // 1) 拉歌单元数据（最多 1000 首）
-  let json = await fetchDetail(ENDPOINTS.detail, 1000);
+  let json = await fetchWithPool((token) => fetchDetail(ENDPOINTS.detail, 1000, token), 'playlist/detail');
   if (!json || (json.code !== undefined && json.code !== 200)) {
-    json = await fetchDetail(ENDPOINTS.detailV3, 1000);
+    json = await fetchWithPool((token) => fetchDetail(ENDPOINTS.detailV3, 1000, token), 'playlist/detailV3');
   }
   if (!json || json.code !== 200) {
     throw new Error(`netease error: code=${json && json.code} message=${json && json.message}`);
@@ -92,7 +142,7 @@ async function getPlaylist(id, onProgress) {
     for (let i = 0; i < missing.length; i += batchSize) {
       const batch = missing.slice(i, i + batchSize);
       try {
-        const r = await fetchSongDetail(batch);
+        const r = await fetchWithPool((token) => fetchSongDetail(batch, token), 'song/detail');
         const list = (r && r.songs) || [];
         tracks = tracks.concat(list);
       } catch (e) {
@@ -183,4 +233,5 @@ function parseIdFromInput(input) {
 module.exports = {
   getPlaylist,
   parseIdFromInput,
+  parseMusicUPool,
 };

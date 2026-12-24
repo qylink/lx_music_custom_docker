@@ -29,9 +29,10 @@ async function filesRoutes(fastify) {
     if (!target.startsWith(config.musicDir)) return reply.code(400).send(fail('invalid path'));
     try {
       await fsp.rm(target, { recursive: true, force: true });
-      // 删除音频时一并清理配套元数据文件（.meta.json / .meta.error.txt）
+      // 删除音频时一并清理配套元数据文件（.meta.json / .meta.error.txt）与下载临时文件
       await fsp.rm(target + '.meta.json', { force: true }).catch(() => {});
       await fsp.rm(target + '.meta.error.txt', { force: true }).catch(() => {});
+      await fsp.rm(target + '.part', { force: true }).catch(() => {});
       return ok({ removed: target });
     } catch (err) {
       return reply.code(400).send(fail(err.message));
@@ -40,8 +41,9 @@ async function filesRoutes(fastify) {
 }
 
 // 配套元数据文件（写 ID3 时生成的 .meta.json / .meta.error.txt）不在文件列表/统计里展示
+// .part 是下载中的临时文件，也不展示
 function isMetaCompanion(name) {
-  return /\.meta\.(json|error\.txt)$/i.test(name) || /\.meta\.json$/i.test(name);
+  return /\.meta\.(json|error\.txt)$/i.test(name) || /\.meta\.json$/i.test(name) || /\.part$/i.test(name);
 }
 
 async function walkFiles(dir, rel, out) {

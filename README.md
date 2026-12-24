@@ -13,6 +13,19 @@
 
 ---
 
+## 关于上游与本项目定位
+
+| 项目 | 状态 |
+| --- | --- |
+| [lyswhut/lx-music-desktop](https://github.com/lyswhut/lx-music-desktop) | **已进入维护模式**。官方在 v2.12.3 / v2.12.7 发布说明中明确：后续开发精力已转向新项目 [any-listen/any-listen](https://github.com/any-listen/any-listen)（含 Web 版，主题含 `nas`）。桌面版 v2.12.7（2026-11-28）为当前最新版本。 |
+| [lyswhut/lx-music-source](https://github.com/lyswhut/lx-music-source) | 官方音源脚本仓库，最后一次提交 2024-06-12（v1.1.2）。本项目内置的 `official-sources/lx-music-source.js` **与上游 master 字节级一致**，已包含该仓库最新的 kw url 修复。 |
+| 本项目 | 独立的自托管实现，把洛雪的「音源 / 歌单 / 下载」三件事搬到 NAS 和本地服务器上，用浏览器操作。不依赖桌面端，零外部 CDN。 |
+
+> 上游进入维护模式**不影响**本项目：音源脚本契约（`module.exports` / `lx.*` API）保持稳定，本项目已完整实现并持续跟随。
+> 想换用官方新项目的话可以直接看 [Any Listen](https://github.com/any-listen/any-listen)；本项目更适合"只想在 NAS 上跑一个轻量下载服务"的场景。
+
+---
+
 ## 1. 快速开始（新手看这里）
 
 ### 方式一：Docker 部署（推荐，3 分钟）
@@ -129,7 +142,7 @@ data/music/
 | --- | --- | --- |
 | `HTTP_PORT` | `3210` | Web 端口（compose 层；host 网络模式下即宿主端口） |
 | `PORT` / `HOST` | `3210` / `0.0.0.0` | 容器内监听端口 / 地址 |
-| `LX_IMAGE` | `qylinkdc/lx_music_custom_docker:1.5.0` | compose 层镜像地址，私有仓库在此覆盖 |
+| `LX_IMAGE` | `qylinkdc/lx_music_custom_docker:1.6.0` | compose 层镜像地址，私有仓库在此覆盖 |
 | `APP_NAME` | `lx-music-docker` | 容器名 |
 | `TZ` | `Asia/Shanghai` | 时区（影响下载时间戳与归档排序） |
 | `DATA_BIND` / `MUSIC_BIND` / `SOURCES_BIND` | `./data` 等 | compose 层挂载路径（NAS 上常改为 `/vol1/...` 绝对路径） |
@@ -141,7 +154,7 @@ data/music/
 | `MAX_RETRIES_PER_SOURCE` | `2` | 同一源内瞬时错误重试次数 |
 | `MAX_ATTEMPTS_PER_SOURCE` | `4` | 切换备选源前单源最大尝试次数（含降质） |
 | `SOURCE_CALL_TIMEOUT` | `15000` | 调用音源脚本方法超时（毫秒） |
-| `NETEASE_MUSIC_U` | （空）| 网易云 Cookie `MUSIC_U`，支持多个用 `\|\|` 分隔轮换；解析私享歌单 + VIP/320k/flac |
+| `NETEASE_MUSIC_U` | （空）| 网易云 Cookie `MUSIC_U`，支持多个用 `\|\|` 分隔轮换（解析歌单与内置音源都会轮换；单个 token 失效会自动换下一个，全部失效时公开歌单仍可导入）；解析私享歌单 + VIP/320k/flac |
 | `NETEASE_USER_AGENT` | Win Chrome | 解析歌单 UA，被风控时可调整 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug`/`info`/`warn`/`error`） |
 
@@ -166,6 +179,10 @@ data/music/
 2. 「全部重试」自动跳过无版权等永久失败项；
 3. 音源本身失效 → 到音源管理页更新脚本（URL 重拉取）或换源；
 4. 频繁失败触发限流 → 调大 `DOWNLOAD_JITTER_*`、调小 `DOWNLOAD_CONCURRENCY`。
+
+**Q：下载中断过，文件是不是坏的？**
+不会。下载先写 `xxx.mp3.part` 临时文件，完整下载成功后才改名为正式文件；中断/超时会自动删掉临时文件，不留半成品。
+另外系统会检查已有文件的文件头，识别出历史遗留的残缺文件并自动重新下载（不会因为"文件已存在"就跳过坏文件）。
 
 **Q：添加的音源不显示 / 报错？**
 脚本需兼容洛雪格式（见 6.2 契约）；`require` 的模块仅限沙箱白名单；到源码查看页看报错信息。

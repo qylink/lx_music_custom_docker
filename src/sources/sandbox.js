@@ -7,6 +7,9 @@ const crypto = require('crypto');
 const axios = require('axios');
 const querystring = require('querystring');
 
+// 沙箱注入给音源脚本的版本号（跟 package.json 保持一致，避免硬编码过期）
+const PKG_VERSION = require('../../package.json').version;
+
 /**
  * 使用 Node.js 内置 vm 模块在受限沙箱中执行音源脚本。
  *
@@ -303,7 +306,7 @@ async function executeSourceScript(scriptCode, filename, meta = {}) {
 
   const baseName = (meta.name || filename || 'source.js').split(/[\\/]/).pop();
   const lx = {
-    VERSION: 'lx-music-docker-1.4.5',
+    VERSION: `lx-music-docker-${PKG_VERSION}`,
     version: '2.0.0',
     env: 'docker',
     platform: 'docker',

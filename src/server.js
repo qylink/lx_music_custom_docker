@@ -21,6 +21,16 @@ const filesRoutes = require('./routes/files');
 const logsRoutes = require('./routes/logs');
 
 const DownloadQueue = require('./services/queue');
+const downloader = require('./services/downloader');
+
+// 应用版本号（以 package.json 为准，避免多处硬编码漂移）
+const pkgVersion = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || 'unknown';
+  } catch (_) {
+    return 'unknown';
+  }
+})();
 
 // 把镜像内置 script/ 目录下的音源脚本拷贝到运行时音源目录 data/sources/。
 // 这些音源会以"用户音源"身份出现（可启用/禁用/删除；删除后重启会重新拷回）。
@@ -55,6 +65,11 @@ process.on('uncaughtException', (err) => {
 
 async function main() {
   seedScriptSources();
+  // 清理历史遗留的 .part 半成品（断电/崩溃导致），避免占空间或干扰下载
+  try {
+    const removed = await downloader.cleanupPartialFiles(config.musicDir);
+    if (removed) logger.info(`[server] cleaned ${removed} stale .part file(s)`);
+  } catch (_) { /* noop */ }
   await sourceManager.loadAll();
 
   const eventBus = new EventEmitter();
@@ -74,13 +89,8 @@ async function main() {
     decorateReply: false,
   });
 
-  fastify.get('/api/health', async () => ok({ uptime: process.uptime(), version: '1.0.0', now: Date.now() }));
+  fastify.get('/api/health', async () => ok({ uptime: process.uptime(), version: pkgVersion, now: Date.now() }));
   fastify.get('/api/info', async () => {
-    let pkgVersion = 'unknown';
-    try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-      pkgVersion = pkg.version || pkgVersion;
-    } catch (_) { /* ignore */ }
     return ok({
       name: 'lx-music-docker',
       version: pkgVersion,

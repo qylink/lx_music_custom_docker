@@ -55,33 +55,75 @@ async function ensureDir(p) {
   await fsp.mkdir(p, { recursive: true });
 }
 
-async function downloadOne(url, targetAbs) {
+/**
+ * 下载到目标文件（原子写入）。
+ *
+ * 先写入 `目标.part` 临时文件，完整下载成功后 rename 成最终文件；
+ * 中途失败/超时/断流则删除临时文件，绝不留下半成品。
+ *
+ * 为什么要这样：队列里有一条「文件已存在 → 跳过下载」的短路逻辑，
+ * 如果直接把半截文件写到最终路径，网络中断就会留下一个残缺的 mp3，
+ * 之后被当成"已下载完成"而永远不再重下（用户拿到的是坏文件）。
+ */
+async function downloadToFile(url, targetAbs, opts = {}) {
+  const { headers, onProgress, timeout, maxBytes } = opts;
   await ensureDir(path.dirname(targetAbs));
+  const partPath = targetAbs + '.part';
+
   const res = await axios.get(url, {
     responseType: 'stream',
-    timeout: config.downloadTimeout,
-    headers: {
-      'User-Agent': 'Mozilla/5.0',
+    timeout: timeout || config.downloadTimeout,
+    headers: headers || {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       Accept: '*/*',
-      Referer: 'https://music.163.com/',
     },
     maxRedirects: 5,
-    maxContentLength: 100 * 1024 * 1024,
+    maxContentLength: maxBytes || 200 * 1024 * 1024,
     validateStatus: (s) => s >= 200 && s < 400,
   });
+
   const total = Number(res.headers['content-length'] || 0);
-  const out = fs.createWriteStream(targetAbs);
   let received = 0;
-  await new Promise((resolve, reject) => {
-    res.data.on('data', (chunk) => {
-      received += chunk.length;
+  const out = fs.createWriteStream(partPath);
+  try {
+    await new Promise((resolve, reject) => {
+      res.data.on('data', (chunk) => {
+        received += chunk.length;
+        if (onProgress) {
+          try { onProgress({ received, total }); } catch (_) { /* 进度回调异常不影响下载 */ }
+        }
+      });
+      res.data.on('error', reject);
+      out.on('error', reject);
+      out.on('finish', resolve);
+      res.data.pipe(out);
     });
-    res.data.on('error', reject);
-    out.on('error', reject);
-    out.on('finish', resolve);
-    res.data.pipe(out);
-  });
+    // rename 到最终路径（Windows 下目标已存在时 rename 会失败，先删旧的）
+    await fsp.unlink(targetAbs).catch(() => {});
+    await fsp.rename(partPath, targetAbs);
+  } catch (err) {
+    await fsp.unlink(partPath).catch(() => {});
+    throw err;
+  }
   return { size: total || received, received };
+}
+
+// 清理历史遗留的 .part 半成品（进程崩溃/断电留下的），启动时调用
+async function cleanupPartialFiles(dir) {
+  let removed = 0;
+  const walk = async (d) => {
+    let entries;
+    try { entries = await fsp.readdir(d, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.name.endsWith('.part')) {
+        try { await fsp.unlink(p); removed++; } catch (_) { /* noop */ }
+      }
+    }
+  };
+  await walk(dir);
+  return removed;
 }
 
 async function writeId3v2(target, meta) {
@@ -118,6 +160,35 @@ function fmtSize(b) {
   if (b < 1024 * 1024) return (b / 1024).toFixed(1) + 'KB';
   if (b < 1024 * 1024 * 1024) return (b / 1024 / 1024).toFixed(2) + 'MB';
   return (b / 1024 / 1024 / 1024).toFixed(2) + 'GB';
+}
+
+/**
+ * 粗略判断文件是否是"完整的音频文件"。
+ *
+ * 用途：早期版本直接写最终路径，网络中断会留下截断的 mp3；
+ * 现在改成 .part 原子写入，但历史遗留的坏文件仍在，
+ * 若只按"文件存在"就跳过下载，用户永远拿不到完整文件。
+ * 这里读文件头判断容器格式，明显不是音频就当作坏文件重新下载。
+ *
+ * 识别：ID3(mp3) / MPEG 同步帧 / fLaC / OggS / RIFF
+ */
+function looksLikeAudio(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(4);
+    const n = fs.readSync(fd, buf, 0, 4, 0);
+    if (n < 2) return false;
+    if (buf.slice(0, 3).toString('latin1') === 'ID3') return true;
+    if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true;   // MPEG 帧同步
+    const head4 = buf.slice(0, 4).toString('latin1');
+    if (head4 === 'fLaC' || head4 === 'OggS' || head4 === 'RIFF' || head4 === 'FORM') return true;
+    return false;
+  } catch (_) {
+    return false;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) { /* noop */ } }
+  }
 }
 
 function fmtShortUrl(url, maxLen = 80) {
@@ -165,7 +236,9 @@ module.exports = {
   joinArtists,
   letterFolder,
   buildTargetFile,
-  downloadOne,
+  downloadToFile,
+  cleanupPartialFiles,
+  looksLikeAudio,
   writeId3v2,
   matches,
   fmtSize,

@@ -1,6 +1,5 @@
 'use strict';
 
-const axios = require('axios');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -126,11 +125,15 @@ retryOne(taskRow) {
       });
       return { id: taskRow.id, targetRel: taskRow.target_relpath, skipped: true, reason: `与 task#${dup.id} 重复` };
     }
-    // 3) 文件已存在 → 标 skipped（不下载）
+    // 3) 文件已存在 → 标 skipped（不下载）；但文件头不是音频 → 视为损坏，重新下载
     let existingSize = 0;
     try {
-      const st = fs.statSync(path.join(config.musicDir, taskRow.target_relpath));
-      if (st.isFile() && st.size > 0) existingSize = st.size;
+      const abs = path.join(config.musicDir, taskRow.target_relpath);
+      const st = fs.statSync(abs);
+      if (st.isFile() && st.size > 0) {
+        if (downloader.looksLikeAudio(abs)) existingSize = st.size;
+        else logger.warn(`[queue] existing file looks broken (${taskRow.target_relpath}), will re-download`);
+      }
     } catch (_) { /* not exists */ }
     if (existingSize > 0) {
       stmts.updateTask.run({
@@ -195,10 +198,15 @@ retryOne(taskRow) {
       name: song.name,
     });
     // 反封号 / 体验优化：目标文件已经存在且非空，直接记为 skipped，不再排队下载
+    // （文件头不是音频 → 视为历史遗留的坏文件，重新下载）
     let existingSize = 0;
     try {
-      const st = fs.statSync(path.join(config.musicDir, targetRel));
-      if (st.isFile() && st.size > 0) existingSize = st.size;
+      const abs = path.join(config.musicDir, targetRel);
+      const st = fs.statSync(abs);
+      if (st.isFile() && st.size > 0) {
+        if (downloader.looksLikeAudio(abs)) existingSize = st.size;
+        else logger.warn(`[queue] existing file looks broken (${targetRel}), will re-download`);
+      }
     } catch (_) { /* not exists */ }
     if (existingSize > 0) {
       const sourceLabel = sourceManager.get(sourceId)?.info?.name || sourceId;
@@ -337,11 +345,11 @@ retryOne(taskRow) {
     this.emit('progress', { id: task.id, status: 'running', progress: 0 });
     logger.info(`[queue] task#${task.id} start:「${task.song_name}」via ${task.source_label} q=${task.quality}`);
 
-    // 防御深度：进入下载前检查目标文件是否已存在；存在则直接记 skipped，不再走网络
+    // 防御深度：进入下载前检查目标文件是否已存在；存在且是完整音频则直接记 skipped
     try {
       const targetAbs = path.join(config.musicDir, task.target_relpath);
       const st = fs.statSync(targetAbs);
-      if (st.isFile() && st.size > 0) {
+      if (st.isFile() && st.size > 0 && downloader.looksLikeAudio(targetAbs)) {
         logger.info(`[queue] task#${task.id} file already exists (${st.size}B), marking skipped`);
         stmts.updateTask.run({
           id: task.id, status: 'skipped', progress: 100, size: st.size,
@@ -468,24 +476,16 @@ retryOne(taskRow) {
 
         logger.info(`[queue] task#${task.id} downloading: ${downloader.fmtShortUrl(url)} → ${task.target_relpath}`);
         const tDl = Date.now();
-        const res = await axios.get(url, {
-          responseType: 'stream',
-          timeout: config.downloadTimeout,
-          headers: headersForTask(task),
-          maxRedirects: 5,
-          maxContentLength: 200 * 1024 * 1024,
-          validateStatus: (s) => s >= 200 && s < 400,
-        });
-        const total = Number(res.headers['content-length'] || 0);
-        let received = 0;
+        // 原子下载：先写 .part，成功后改名。失败会清掉半成品，
+        // 避免"文件已存在"短路逻辑把截断文件当成已下载完成。
         let lastTick = Date.now();
         let lastBytes = 0;
         let speed = 0;
         let eta = 0;
-        const out = fs.createWriteStream(targetAbs);
-        await new Promise((resolve, reject) => {
-          res.data.on('data', (chunk) => {
-            received += chunk.length;
+        const dl = await downloader.downloadToFile(url, targetAbs, {
+          headers: headersForTask(task),
+          timeout: config.downloadTimeout,
+          onProgress: ({ received, total }) => {
             const now = Date.now();
             const dt = now - lastTick;
             if (dt >= 1000) {
@@ -502,23 +502,19 @@ retryOne(taskRow) {
                 this._lastEmit = now;
               }
             }
-          });
-          res.data.on('error', reject);
-          out.on('error', reject);
-          out.on('finish', resolve);
-          res.data.pipe(out);
+          },
         });
 
-        const finalSize = total || received;
+        const finalSize = dl.size;
         const dt = Date.now() - tDl;
-stmts.updateTask.run({
-        id: task.id, status: 'success', progress: 100, size: finalSize,
-        targetRelpath: task.target_relpath, error: '',
-        sourceId: task.source_id, sourceLabel: task.source_label,
-        fallbackIndex: task.fallback_index, quality: effectiveQuality,
-        retryCount: task.retry_count || 0, errorKind: null, triedSources: task.tried_sources || null,
-        updatedAt: Date.now(),
-      });
+        stmts.updateTask.run({
+          id: task.id, status: 'success', progress: 100, size: finalSize,
+          targetRelpath: task.target_relpath, error: '',
+          sourceId: task.source_id, sourceLabel: task.source_label,
+          fallbackIndex: task.fallback_index, quality: effectiveQuality,
+          retryCount: task.retry_count || 0, errorKind: null, triedSources: task.tried_sources || null,
+          updatedAt: Date.now(),
+        });
         this.emit('progress', { id: task.id, status: 'success', progress: 100, size: finalSize });
         this.counters.downloaded++;
         this.counters.bytesDownloaded += finalSize;
@@ -565,7 +561,7 @@ stmts.updateTask.run({
           const code = err && err.code ? ` [${err.code}]` : '';
           const status = err && err.response && err.response.status ? ` (HTTP ${err.response.status})` : '';
           logger.warn(`[queue] task#${task.id} attempt ${attempt}/${maxAttempts} failed (${kind}): ${err && err.message ? err.message : err}${code}${status}`);
-        this.counters.musicUrlFail++;
+          this.counters.musicUrlFail++;
 
         // 反封号：transient / rate_limited 错误先退避再重试；permanent 错误跳过（直接走 fallback）
         if ((kind === 'transient' || kind === 'rate_limited') && attempt < maxAttempts) {
