@@ -304,11 +304,13 @@ async function loadPlaylists() {
       <div class="actions">
         <button data-act="open">打开</button>
         <button data-act="update">更新</button>
+        <button data-act="dlall" class="primary">下载全部</button>
         <button data-act="del" class="danger">删除</button>
       </div>
     `;
     card.querySelector('[data-act=open]').onclick = () => openPlaylist(p.id);
     card.querySelector('[data-act=update]').onclick = () => importPlaylistWithProgress({ id: p.id }, 'update');
+    card.querySelector('[data-act=dlall]').onclick = (e) => downloadAllOfPlaylist(p, e.currentTarget);
     card.querySelector('[data-act=del]').onclick = async () => {
       if (!confirm(`删除歌单 ${p.name} ？`)) return;
       await api('DELETE', `/api/playlist/${p.id}`);
@@ -318,10 +320,84 @@ async function loadPlaylists() {
   });
 }
 
+// 歌单卡片「下载全部」：服务端遍历整张歌单入队，已下载的自动跳过
+async function downloadAllOfPlaylist(pl, btn) {
+  const sourceId = $('#matchSource').value;
+  if (!sourceId) return toast('没有可用的下载音源，请先在音源管理里启用', 'warn');
+  const total = pl.track_count || 0;
+  if (!confirm(`将「${pl.name}」全部 ${total} 首加入下载队列？\n已下载的会自动跳过，不会重复下载。`)) return;
+
+  const quality = $('#quality').value;
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '入队中...';
+  try {
+    const allSources = await api('GET', '/api/sources');
+    const fallbackAll = allSources
+      .filter((s) => s.enabled && (s.methods || []).includes('musicUrl'))
+      .map((s) => s.id)
+      .filter((id) => id !== sourceId);
+    const r = await api('POST', `/api/playlist/${pl.id}/download-all`, {
+      sourceId, quality, fallbackSourceIds: fallbackAll,
+    });
+    const reasons = r.skippedReasons
+      ? Object.entries(r.skippedReasons).map(([k, n]) => `${k} ×${n}`).join('，')
+      : '';
+    toast(
+      `「${pl.name}」已入队 ${r.enqueued} / ${r.total}`
+      + (r.skipped ? `（跳过 ${r.skipped}：${reasons}）` : '')
+      + (r.errors ? `，失败 ${r.errors}` : ''),
+      r.enqueued ? 'ok' : 'warn',
+    );
+    // 跳到下载管理页看进度
+    $$('.tab').forEach((x) => x.classList.remove('active'));
+    $$('.panel').forEach((p) => p.classList.remove('active'));
+    $('.tab[data-tab=download]').classList.add('active');
+    $('.panel[data-panel=download]').classList.add('active');
+    loadDownloads();
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
 async function openPlaylist(id) {
   window.__currentPlaylistId = id;
   window.__currentPage = 1;
   await renderPlaylistPage();
+}
+
+// 下载完成后刷新歌单页的「已下载」标记（只更新徽章，不重绘整页，保留勾选与匹配结果）
+let __plDlRefreshTimer = null;
+function schedulePlaylistDlRefresh() {
+  if (!window.__currentPlaylistId) return;
+  const panel = $('.panel[data-panel=playlist]');
+  if (!panel || !panel.classList.contains('active')) return;   // 不在歌单页就不刷
+  if (__plDlRefreshTimer) return;
+  __plDlRefreshTimer = setTimeout(() => {
+    __plDlRefreshTimer = null;
+    refreshPlaylistDlMarks().catch(() => {});
+  }, 1500);
+}
+
+async function refreshPlaylistDlMarks() {
+  const id = window.__currentPlaylistId;
+  if (!id) return;
+  const limit = parseInt($('#plPageSize').value, 10) || 100;
+  const page = window.__currentPage || 1;
+  const data = await api('GET', `/api/playlist/${id}?page=${page}&limit=${limit}`);
+  const rows = Array.from($('#plTrackBody').children);
+  (data.tracks || []).forEach((t, i) => {
+    const tr = rows[i];
+    if (!tr) return;
+    const cell = tr.querySelector('[data-col=status]');
+    if (cell) cell.innerHTML = t.downloaded ? '<span class="badge-dl" title="已下载且文件完好">✓ 已下载</span>' : '';
+    tr.classList.toggle('downloaded', !!t.downloaded);
+  });
+  const name = (data.playlist && data.playlist.name) || '';
+  $('#plDetailTitle').textContent = `${name} · 共 ${data.total} 首 · 已下载 ${data.downloadedCount || 0} 首`;
 }
 
 async function renderPlaylistPage() {
@@ -331,10 +407,10 @@ async function renderPlaylistPage() {
   const page = window.__currentPage || 1;
   const data = await api('GET', `/api/playlist/${id}?page=${page}&limit=${limit}`);
   $('#playlistDetail').style.display = '';
-  $('#plDetailTitle').textContent = `${data.playlist.name} · 共 ${data.total} 首`;
   const tbody = $('#plTrackBody');
   tbody.innerHTML = '';
   const basePos = (page - 1) * limit;
+  let dlOnPage = 0;
   data.tracks.forEach((t, i) => {
     const tr = document.createElement('tr');
     tr.dataset.song = JSON.stringify({
@@ -343,6 +419,10 @@ async function renderPlaylistPage() {
       artists: (t.artists || '').split(',').filter(Boolean),
       album: t.album,
     });
+    if (t.downloaded) {
+      tr.classList.add('downloaded');
+      dlOnPage++;
+    }
     tr.innerHTML = `
       <td><input type="checkbox" data-pos="${basePos + i}" checked></td>
       <td>${basePos + i + 1}</td>
@@ -350,11 +430,15 @@ async function renderPlaylistPage() {
       <td>${escapeHtml(t.artists || '')}</td>
       <td>${escapeHtml(t.album || '')}</td>
       <td>${fmtDuration(t.duration)}</td>
+      <td data-col="status">${t.downloaded ? '<span class="badge-dl" title="已下载且文件完好">✓ 已下载</span>' : ''}</td>
       <td data-col="match">-</td>
     `;
     tbody.appendChild(tr);
   });
-  $('#plPageInfo').textContent = `第 ${data.page} / ${data.pages} 页 · 共 ${data.total} 首`;
+  $('#plDetailTitle').textContent =
+    `${data.playlist.name} · 共 ${data.total} 首 · 已下载 ${data.downloadedCount || 0} 首`;
+  $('#plPageInfo').textContent = `第 ${data.page} / ${data.pages} 页 · 共 ${data.total} 首`
+    + (dlOnPage ? ` · 本页已下载 ${dlOnPage} 首` : '');
   $('#plPagePrev').disabled = data.page <= 1;
   $('#plPageNext').disabled = data.page >= data.pages;
   window.__currentTotal = data.total;
@@ -546,6 +630,15 @@ $('#btnEnqueue').onclick = async () => {
   const quality = $('#quality').value;
   const playlistId = window.__currentPlaylistId || null;
   let succ = 0, skipped = 0, errCount = 0, extra = '';
+  const skipReasons = {};
+  // 统计入队结果：成功 / 跳过（带原因）/ 失败
+  const tally = (items) => {
+    succ += items.filter((x) => !x.error && !x.skipped).length;
+    const sk = items.filter((x) => x.skipped);
+    skipped += sk.length;
+    sk.forEach((x) => { const k = x.reason || '未知原因'; skipReasons[k] = (skipReasons[k] || 0) + 1; });
+    errCount += items.filter((x) => x.error).length;
+  };
 
   // 未命中的 → 用默认源
   if (unmatched.length) {
@@ -557,9 +650,7 @@ $('#btnEnqueue').onclick = async () => {
       sourceId: defaultSourceId, fallbackSourceIds: fallbackAll.filter((s) => s !== defaultSourceId),
       songs, quality, playlistId,
     });
-    succ += r.enqueued.filter((x) => !x.error && !x.skipped).length;
-    skipped += r.enqueued.filter((x) => x.skipped).length;
-    errCount += r.enqueued.filter((x) => x.error).length;
+    tally(r.enqueued);
   }
   // 命中的 → 各按命中原分组
   for (const [mSrc, list] of bySource) {
@@ -571,13 +662,14 @@ $('#btnEnqueue').onclick = async () => {
       sourceId: mSrc, fallbackSourceIds: fallbackAll.filter((s) => s !== mSrc),
       songs, quality, playlistId,
     });
-    succ += r.enqueued.filter((x) => !x.error && !x.skipped).length;
-    skipped += r.enqueued.filter((x) => x.skipped).length;
-    errCount += r.enqueued.filter((x) => x.error).length;
+    tally(r.enqueued);
     extra += `（${(allSources.find((s) => s.id === mSrc) || {}).fileName || mSrc} 组）`;
   }
   try {
-    toast(`已入队 ${succ} / ${targets.length}（跳过重复 ${skipped}${errCount ? `，失败 ${errCount}` : ''}）${extra}`, 'ok');
+    const skipText = skipped
+      ? `（跳过 ${skipped}：${Object.entries(skipReasons).map(([k, n]) => `${k} ×${n}`).join('，')}）`
+      : '';
+    toast(`已入队 ${succ} / ${targets.length}${skipText}${errCount ? `，失败 ${errCount}` : ''}${extra}`, 'ok');
     $$('.tab').forEach((x) => x.classList.remove('active'));
     $$('.panel').forEach((p) => p.classList.remove('active'));
     $('.tab[data-tab=download]').classList.add('active');
@@ -963,6 +1055,8 @@ function bindProgressStream() {
     es.addEventListener('progress', (e) => {
       const data = JSON.parse(e.data);
       if (!data || !data.id) return;
+      // 有歌下载完成 → 歌单页的「已下载」标记跟着更新
+      if (data.status === 'success') schedulePlaylistDlRefresh();
       // pruned → 行已被删，直接从 DOM 移除
       if (data.status === 'pruned') {
         const tr = $(`#dlBody tr[data-id="${data.id}"]`);

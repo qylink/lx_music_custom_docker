@@ -231,6 +231,38 @@ function headersForSource(sourceLabel, sourceId) {
   };
 }
 
+// 统一相对路径分隔符（DB 里存的是 path.join 结果，Windows 是 \，Linux 是 /）
+function normRel(p) {
+  return String(p || '').replace(/\\/g, '/');
+}
+
+/**
+ * 扫描音乐目录，返回 { 相对路径 -> 文件大小 } 映射。
+ *
+ * 用途：歌单页要标注"哪些歌已下载"，如果每首歌都单独 stat/open，
+ * 1900 首的歌单会非常慢。这里一次遍历目录拿到全量清单，再做内存比对。
+ */
+async function scanMusicFiles(dir) {
+  const map = new Map();
+  const walk = async (d, rel) => {
+    let entries;
+    try { entries = await fsp.readdir(d, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (e.name === '.part') continue;
+        await walk(p, r);
+      } else if (!/\.part$/i.test(e.name) && !/\.meta\.(json|error\.txt)$/i.test(e.name)) {
+        const st = await fsp.stat(p).catch(() => null);
+        if (st && st.isFile() && st.size > 0) map.set(normRel(r), st.size);
+      }
+    }
+  };
+  await walk(dir, '');
+  return map;
+}
+
 module.exports = {
   sanitize,
   joinArtists,
@@ -239,6 +271,8 @@ module.exports = {
   downloadToFile,
   cleanupPartialFiles,
   looksLikeAudio,
+  scanMusicFiles,
+  normRel,
   writeId3v2,
   matches,
   fmtSize,

@@ -182,6 +182,7 @@ const stmts = {
   listPlaylists: db.prepare(`SELECT * FROM playlists ORDER BY imported_at DESC`),
   getPlaylist: db.prepare(`SELECT * FROM playlists WHERE id = ?`),
   getPlaylistTracks: db.prepare(`SELECT * FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`),
+  getPlaylistTracksByPlaylist: db.prepare(`SELECT * FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC`),
   getPlaylistTracksPage: db.prepare(`SELECT * FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC LIMIT ? OFFSET ?`),
   countPlaylistTracks: db.prepare(`SELECT COUNT(*) AS c FROM playlist_tracks WHERE playlist_id = ?`),
   upsertSongCache: db.prepare(`

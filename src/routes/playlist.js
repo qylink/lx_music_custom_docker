@@ -2,11 +2,64 @@
 
 const netease = require('../services/netease');
 const downloader = require('../services/downloader');
+const config = require('../config');
 const logger = require('../utils/logger');
 const { stmts, db } = require('../db');
 const { ok, fail } = require('../utils/response');
 
-async function playlistRoutes(fastify) {
+async function playlistRoutes(fastify, deps = {}) {
+  const queue = deps.queue;
+
+  // 歌单「已下载」统计缓存：扫目录有 IO，30s 内复用
+  const dlCache = new Map(); // playlistId -> { at, count }
+  const DL_CACHE_TTL = 30000;
+
+  // 音乐目录清单缓存：一次遍历拿到全部文件，避免每个请求都扫两遍目录
+  let fileMapCache = null;
+  let fileMapAt = 0;
+  const FILE_MAP_TTL = 10000;
+  async function getFileMap() {
+    if (fileMapCache && Date.now() - fileMapAt < FILE_MAP_TTL) return fileMapCache;
+    try {
+      fileMapCache = await downloader.scanMusicFiles(config.musicDir);
+      fileMapAt = Date.now();
+    } catch (_) {
+      fileMapCache = fileMapCache || new Map();
+    }
+    return fileMapCache;
+  }
+
+  // 有新歌下载成功 → 立即失效缓存，让歌单页的「已下载」统计马上变准
+  if (queue && typeof queue.on === 'function') {
+    try {
+      queue.on('progress', (p) => {
+        if (p && p.status === 'success') {
+          dlCache.clear();
+          fileMapCache = null;
+          fileMapAt = 0;
+        }
+      });
+    } catch (_) { /* noop */ }
+  }
+
+  async function playlistDownloadedCount(playlistId, fileMap) {
+    const hit = dlCache.get(playlistId);
+    if (hit && Date.now() - hit.at < DL_CACHE_TTL) return hit.count;
+    let count = 0;
+    try {
+      const all = stmts.getPlaylistTracksByPlaylist.all(playlistId);
+      for (const t of all) {
+        if (queue && queue.isDownloaded({
+          name: t.name,
+          artists: (t.artists || '').split(',').filter(Boolean),
+          album: t.album,
+        }, fileMap, { verifyHeader: false }).downloaded) count++;
+      }
+    } catch (_) { /* noop */ }
+    dlCache.set(playlistId, { at: Date.now(), count });
+    return count;
+  }
+
   fastify.post('/api/playlist/import', async (req, reply) => {
     const body = req.body || {};
     if (!body.id && !body.url) {
@@ -65,7 +118,28 @@ async function playlistRoutes(fastify) {
     const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 50));
     const offset = (page - 1) * limit;
     const total = stmts.countPlaylistTracks.get(req.params.id).c;
-    const tracks = stmts.getPlaylistTracksPage.all(req.params.id, limit, offset);
+    const rows = stmts.getPlaylistTracksPage.all(req.params.id, limit, offset);
+
+    // 标注每首歌是否「已下载且文件完好」（坏文件不算，会重新下载）
+    const fileMap = await getFileMap();
+    const tracks = rows.map((t) => {
+      const st = queue
+        ? queue.isDownloaded({
+          name: t.name,
+          artists: (t.artists || '').split(',').filter(Boolean),
+          album: t.album,
+        }, fileMap)
+        : { downloaded: false, relpath: '', size: 0 };
+      return {
+        ...t,
+        downloaded: !!st.downloaded,
+        fileSize: st.size || 0,
+        targetRelpath: st.relpath || '',
+      };
+    });
+
+    const downloadedCount = await playlistDownloadedCount(req.params.id, fileMap);
+
     return ok({
       playlist: pl,
       tracks,
@@ -73,6 +147,66 @@ async function playlistRoutes(fastify) {
       limit,
       total,
       pages: Math.ceil(total / limit),
+      downloadedCount,
+    });
+  });
+
+  /**
+   * 一键下载歌单全部歌曲。
+   *
+   * 在服务端遍历整张歌单入队（不依赖前端翻页勾选），每首歌仍走 queue.enqueue：
+   *   - 已下载且文件完好 → 跳过（不入队、不重下）
+   *   - 已有任务记录（同 song_key）→ 跳过
+   *   - 其余 → 正常入队
+   */
+  fastify.post('/api/playlist/:id/download-all', async (req, reply) => {
+    const pl = stmts.getPlaylist.get(req.params.id);
+    if (!pl) return reply.code(404).send(fail('playlist not found'));
+    if (!queue) return reply.code(500).send(fail('queue unavailable'));
+
+    const body = req.body || {};
+    const sourceId = body.sourceId;
+    if (!sourceId) return reply.code(400).send(fail('sourceId required'));
+    const quality = body.quality || config.downloadQuality;
+    const fallbackSourceIds = Array.isArray(body.fallbackSourceIds) ? body.fallbackSourceIds : [];
+
+    const tracks = stmts.getPlaylistTracksByPlaylist.all(req.params.id);
+    const results = [];
+    for (const t of tracks) {
+      try {
+        results.push(queue.enqueue({
+          sourceId,
+          song: {
+            song: t.name,
+            name: t.name,
+            songId: t.song_id,
+            songmid: t.song_id,
+            artists: (t.artists || '').split(',').filter(Boolean),
+            album: t.album,
+            duration: t.duration || 0,
+          },
+          quality,
+          playlistId: String(pl.id),
+          fallbackSourceIds,
+        }));
+      } catch (err) {
+        results.push({ error: err.message, song: t.name });
+      }
+    }
+
+    const skippedItems = results.filter((r) => r.skipped);
+    const skippedReasons = {};
+    skippedItems.forEach((r) => {
+      const k = r.reason || '未知原因';
+      skippedReasons[k] = (skippedReasons[k] || 0) + 1;
+    });
+
+    return ok({
+      total: tracks.length,
+      enqueued: results.filter((r) => !r.error && !r.skipped).length,
+      skipped: skippedItems.length,
+      skippedReasons,
+      errors: results.filter((r) => r.error).length,
     });
   });
 

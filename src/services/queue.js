@@ -185,6 +185,48 @@ retryOne(taskRow) {
     return `fuzzy:${name}|${artists}`;
   }
 
+  /**
+   * 判断这首歌是否「已下载且文件完好」。
+   *
+   * 判定口径与 enqueue 的跳过逻辑完全一致：
+   *   目标文件存在 + 非空 + 文件头是合法音频（坏文件不算已下载，会重新下）
+   *
+   * @param song      { name, artists, album }
+   * @param fileMap   可选：scanMusicFiles() 的结果，避免逐首 stat（歌单页批量判定用）
+   * @param opts      { verifyHeader:false } 时只查存在性（歌单统计用，省掉上千次文件头读取）
+   */
+  isDownloaded(song, fileMap = null, opts = {}) {
+    const verifyHeader = opts.verifyHeader !== false;
+    const targetRel = downloader.buildTargetFile({
+      artist: downloader.joinArtists(song.artists),
+      album: song.album || 'Singles',
+      name: song.name,
+    });
+    const key = downloader.normRel(targetRel);
+    const abs = path.join(config.musicDir, targetRel);
+
+    // 有目录快照：先在内存里比对，命中才做文件头校验
+    if (fileMap) {
+      const size = fileMap.get(key);
+      if (!size) return { downloaded: false, relpath: targetRel, size: 0 };
+      if (verifyHeader && !downloader.looksLikeAudio(abs)) {
+        return { downloaded: false, relpath: targetRel, size: 0 };
+      }
+      return { downloaded: true, relpath: targetRel, size };
+    }
+
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size <= 0) return { downloaded: false, relpath: targetRel, size: 0 };
+      if (verifyHeader && !downloader.looksLikeAudio(abs)) {
+        return { downloaded: false, relpath: targetRel, size: 0 };
+      }
+      return { downloaded: true, relpath: targetRel, size: st.size };
+    } catch (_) {
+      return { downloaded: false, relpath: targetRel, size: 0 };
+    }
+  }
+
   enqueue({ sourceId, song, quality, playlistId = null, fallbackSourceIds = [] }) {
     const songKey = this.computeSongKey(song);
     const dup = songKey ? stmts.existingTaskBySongKey.get(songKey) : null;

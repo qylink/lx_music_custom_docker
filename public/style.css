@@ -247,6 +247,14 @@ button:disabled{opacity:.5;cursor:not-allowed;transform:none}
   background:var(--warn-bg);color:var(--warn);border-radius:40px;
   vertical-align:middle;margin-right:.3em;font-weight:600;border:1px solid rgba(255,255,255,.2);
 }
+.badge-dl{
+  display:inline-block;font-size:.72em;padding:.18em .6em;
+  background:var(--ok-bg);color:var(--ok);border-radius:40px;
+  vertical-align:middle;font-weight:600;border:1px solid rgba(255,255,255,.2);
+  white-space:nowrap;
+}
+table.songs tr.downloaded td{opacity:.62}
+table.songs tr.downloaded td[data-col="status"]{opacity:1}
 .src-url{
   font-size:.68em;color:var(--muted);background:rgba(255,255,255,.35);
   padding:.18em .6em;border-radius:40px;

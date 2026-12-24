@@ -109,7 +109,7 @@ async function main() {
   });
 
   await fastify.register(async (f) => sourcesRoutes(f));
-  await fastify.register(async (f) => playlistRoutes(f));
+  await fastify.register(async (f) => playlistRoutes(f, { queue }));
   await fastify.register(async (f) => musicRoutes(f));
   await fastify.register(async (f) => downloadRoutes(f, { queue, eventBus }));
   await fastify.register(async (f) => filesRoutes(f));
