@@ -124,6 +124,43 @@ migrateDownloadTasks();
 // song_key 列可能由上面迁移新增，索引必须放在迁移之后
 db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_song_key ON download_tasks(song_key)`);
 
+// updateTask 是队列最热的写路径：批量下载时上千任务同时写，
+// 偶发 "database is locked" 若直接冒泡，会让 worker 异常退出、任务行永远停在 running。
+// 这里统一加重试（同步退避 10/30/90/250ms），所有调用点自动受益。
+const updateTaskStmt = db.prepare(`
+    UPDATE download_tasks SET
+      status = @status,
+      progress = @progress,
+      size = @size,
+      target_relpath = @targetRelpath,
+      error = @error,
+      source_id = @sourceId,
+      source_label = @sourceLabel,
+      fallback_index = @fallbackIndex,
+      quality = @quality,
+      retry_count = @retryCount,
+      error_kind = @errorKind,
+      tried_sources = @triedSources,
+      updated_at = @updatedAt
+    WHERE id = @id
+  `);
+
+function runWithLockRetry(stmt, payload, retries = 5) {
+  let lastErr = null;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return stmt.run(payload);
+    } catch (err) {
+      lastErr = err;
+      const msg = err && err.message ? err.message : String(err);
+      if (!/database is locked|SQLITE_BUSY/i.test(msg)) throw err;
+      const wait = [10, 30, 90, 250, 500][Math.min(i, 4)];
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+  throw lastErr;
+}
+
 const stmts = {
   upsertPlaylist: db.prepare(`
     INSERT INTO playlists(id, source, name, cover, track_count, imported_at)
@@ -152,23 +189,9 @@ const stmts = {
       @createdAt, @updatedAt, @playlistId
     )
   `),
-  updateTask: db.prepare(`
-    UPDATE download_tasks SET
-      status = @status,
-      progress = @progress,
-      size = @size,
-      target_relpath = @targetRelpath,
-      error = @error,
-      source_id = @sourceId,
-      source_label = @sourceLabel,
-      fallback_index = @fallbackIndex,
-      quality = @quality,
-      retry_count = @retryCount,
-      error_kind = @errorKind,
-      tried_sources = @triedSources,
-      updated_at = @updatedAt
-    WHERE id = @id
-  `),
+  updateTask: {
+    run: (payload) => runWithLockRetry(updateTaskStmt, payload),
+  },
   listTasks: db.prepare(`
     SELECT * FROM download_tasks
     ORDER BY id DESC

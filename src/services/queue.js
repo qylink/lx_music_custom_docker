@@ -101,6 +101,7 @@ class DownloadQueue extends EventEmitter {
       bytesDownloaded: 0,
     };
     this.statsTimer = null;
+    this.watchdogTimer = null;
   }
 
   // 重试一个已存在的 failed 任务（task 行）：先经过 dedup + file-exists 检查，再决定
@@ -161,19 +162,25 @@ retryOne(taskRow) {
   async resumePending() {
     // 启动时把上次未完成的 running 任务标记为 interrupted，回退到 pending
     const rows = db.prepare(`SELECT * FROM download_tasks WHERE status = 'running'`).all();
-    rows.forEach((row) => {
-      if (row.status === 'running') {
+    let reset = 0;
+    for (const row of rows) {
+      if (row.status !== 'running') continue;
+      try {
         stmts.updateTask.run({
           id: row.id, status: 'pending', progress: 0, size: 0,
-          targetRelpath: row.target_relpath, error: 'interrupted (restart)',
-          sourceId: row.source_id, sourceLabel: row.source_label,
-          fallbackIndex: row.fallback_index, quality: row.quality,
+          targetRelpath: row.target_relpath || '', error: 'interrupted (restart)',
+          sourceId: row.source_id || '', sourceLabel: row.source_label || '',
+          fallbackIndex: row.fallback_index || 0, quality: row.quality || '',
           retryCount: row.retry_count || 0, errorKind: row.error_kind || null, triedSources: row.tried_sources || null,
           updatedAt: Date.now(),
         });
+        reset++;
+      } catch (err) {
+        // 单行失败不能影响其它行（否则会留下永远不动的孤儿行）
+        logger.error(`[queue] resume failed for task#${row.id}: ${err && err.message ? err.message : err}`);
       }
-    });
-    logger.info(`[queue] resumed ${rows.length} pending/running task(s)`);
+    }
+    logger.info(`[queue] resumed ${reset}/${rows.length} interrupted task(s)`);
   }
 
   // 稳定去重键：优先用源内原生 ID（netease 歌单的 song_id），否则 名称+艺人
@@ -315,12 +322,20 @@ retryOne(taskRow) {
     // 启动后每30 秒输出一条汇总统计
     if (this.statsTimer) clearInterval(this.statsTimer);
     this.statsTimer = setInterval(() => this.#logStats(), 30000);
+    // 看门狗：每 60 秒检查一次有没有卡死的 running 任务（自愈孤儿行）
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => {
+      try { this.#watchdogStuckTasks(); } catch (err) {
+        logger.error('[queue] watchdog error:', err && err.message ? err.message : err);
+      }
+    }, 60000);
     logger.info(`[queue] started with concurrency=${this.concurrency}`);
   }
 
   async stop() {
     this.stopped = true;
     if (this.statsTimer) { clearInterval(this.statsTimer); this.statsTimer = null; }
+    if (this.watchdogTimer) { clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     this.#logStats('final');
   }
 
@@ -343,6 +358,85 @@ retryOne(taskRow) {
     }
   }
 
+  /**
+   * 安全写任务行：DB 层（db/index.js）已对 "database is locked" 做了统一重试，
+   * 这里只做语义封装：失败时不影响后续流程。
+   */
+  safeUpdateTask(payload) {
+    try {
+      stmts.updateTask.run(payload);
+      return true;
+    } catch (err) {
+      logger.error(`[queue] update task#${payload && payload.id} failed: ${err && err.message ? err.message : err}`);
+      return false;
+    }
+  }
+
+  /**
+   * worker 异常退出时复位任务行：绝不能让任务永远停在 running。
+   * - DB 锁等瞬时问题 → 回到 pending 重排队
+   * - 其他异常 → 标记 failed（用户可在 UI 手动重试）
+   */
+  #resetTaskAfterWorkerError(task, err) {
+    const msg = `worker error: ${err && err.message ? err.message : String(err)}`;
+    const transient = /database is locked|SQLITE_BUSY|busy/i.test(msg);
+    try {
+      this.safeUpdateTask({
+        id: task.id,
+        status: transient ? 'pending' : 'failed',
+        progress: 0, size: 0,
+        targetRelpath: task.target_relpath,
+        error: msg,
+        sourceId: task.source_id, sourceLabel: task.source_label,
+        fallbackIndex: task.fallback_index, quality: task.quality,
+        retryCount: task.retry_count || 0,
+        errorKind: transient ? 'transient' : 'unknown',
+        triedSources: task.tried_sources || null,
+        updatedAt: Date.now(),
+      });
+      logger.warn(`[queue] task#${task.id} reset to ${transient ? 'pending' : 'failed'} after worker error: ${msg}`);
+    } catch (e) {
+      logger.error(`[queue] failed to reset task#${task.id}: ${e && e.message ? e.message : e}`);
+    }
+  }
+
+  /**
+   * 看门狗：把「卡住」的 running 任务复位重排队。
+   *
+   * 触发场景：进程崩溃、死锁、音源挂起等导致任务行停在 running 但没人处理。
+   * 正常下载期间会定期刷新 updated_at（心跳），所以超时阈值可以放得比较宽。
+   */
+  #watchdogStuckTasks() {
+    const STALE_MS = 10 * 60 * 1000; // 10 分钟没有任何更新 → 视为卡死
+    let rows = [];
+    try {
+      rows = db.prepare(`SELECT * FROM download_tasks WHERE status = 'running'`).all();
+    } catch (_) { return; }
+    const now = Date.now();
+    for (const r of rows) {
+      const age = now - (r.updated_at || 0);
+      if (age < STALE_MS) continue;
+      try {
+        this.safeUpdateTask({
+          id: r.id,
+          status: 'pending',
+          progress: 0, size: 0,
+          // 保留原有目标路径 / 音源 / 音质，只是重新排队
+          targetRelpath: r.target_relpath || '',
+          error: `stuck task detected (no update for ${Math.round(age / 1000)}s), re-queued`,
+          sourceId: r.source_id || '', sourceLabel: r.source_label || '',
+          fallbackIndex: r.fallback_index || 0, quality: r.quality || '',
+          retryCount: r.retry_count || 0, errorKind: 'transient',
+          triedSources: r.tried_sources || null,
+          updatedAt: now,
+        });
+        logger.warn(`[queue] watchdog: task#${r.id} stuck for ${Math.round(age / 1000)}s → re-queued`);
+      } catch (e) {
+        logger.error(`[queue] watchdog failed for task#${r.id}: ${e && e.message ? e.message : e}`);
+      }
+    }
+  }
+
   async #workerLoop() {
     while (!this.stopped) {
       const next = await this.#nextPending();
@@ -353,6 +447,8 @@ retryOne(taskRow) {
       this.active += 1;
       try { await this.#process(next); } catch (err) {
         logger.error('[queue] worker loop error:', err && err.stack ? err.stack : err);
+        // 兜底复位：worker 异常退出时不能把任务留在 running（会变成永远不动的孤儿行）
+        this.#resetTaskAfterWorkerError(next, err);
       }
       this.active = Math.max(0, this.active - 1);
     }
@@ -525,6 +621,7 @@ retryOne(taskRow) {
         let lastBytes = 0;
         let speed = 0;
         let eta = 0;
+        let lastHeartbeat = Date.now();
         const dl = await downloader.downloadToFile(url, targetAbs, {
           headers: headersForTask(task),
           timeout: config.downloadTimeout,
@@ -544,6 +641,20 @@ retryOne(taskRow) {
                 this.emit('progress', { id: task.id, status: 'running', progress: p, received, total, speed, eta });
                 this._lastEmit = now;
               }
+            }
+            // 心跳：长下载期间定期刷新 updated_at，避免被看门狗误判为卡死
+            if (now - lastHeartbeat > 30000) {
+              lastHeartbeat = now;
+              try {
+                this.safeUpdateTask({
+                  id: task.id, status: 'running', progress: Math.min(99, Math.floor((received / Math.max(1, total)) * 100)), size: received,
+                  targetRelpath: task.target_relpath, error: '',
+                  sourceId: task.source_id, sourceLabel: task.source_label,
+                  fallbackIndex: task.fallback_index, quality: effectiveQuality,
+                  retryCount: task.retry_count || 0, errorKind: null, triedSources: task.tried_sources || null,
+                  updatedAt: now,
+                });
+              } catch (_) { /* 心跳失败不影响下载 */ }
             }
           },
         });

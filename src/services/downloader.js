@@ -85,23 +85,50 @@ async function downloadToFile(url, targetAbs, opts = {}) {
   const total = Number(res.headers['content-length'] || 0);
   let received = 0;
   const out = fs.createWriteStream(partPath);
+  // 停滞看门狗：下载过程中如果 N 秒收不到任何数据，判定连接挂死并主动中断。
+  // axios 的 timeout 只覆盖到「响应头到达」，响应体流式传输阶段没有超时保护，
+  // 一个卡死的 CDN 连接会让 worker 永久卡住（任务行停在 running，UI 显示「进行中」）。
+  const stallMs = opts.stallTimeoutMs || 30000;
+  let stallTimer = null;
+  let stalled = false;
+  const armStall = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      stalled = true;
+      try { res.data.destroy(new Error(`download stalled (no data for ${Math.round(stallMs / 1000)}s)`)); } catch (_) { /* noop */ }
+      try { out.destroy(); } catch (_) { /* noop */ }
+    }, stallMs);
+    if (stallTimer.unref) stallTimer.unref();
+  };
+  armStall();
   try {
     await new Promise((resolve, reject) => {
       res.data.on('data', (chunk) => {
         received += chunk.length;
+        armStall();
         if (onProgress) {
           try { onProgress({ received, total }); } catch (_) { /* 进度回调异常不影响下载 */ }
         }
       });
-      res.data.on('error', reject);
-      out.on('error', reject);
-      out.on('finish', resolve);
+      res.data.on('error', (err) => {
+        if (stallTimer) clearTimeout(stallTimer);
+        reject(stalled ? new Error(`download stalled (no data for ${Math.round(stallMs / 1000)}s)`) : err);
+      });
+      out.on('error', (err) => {
+        if (stallTimer) clearTimeout(stallTimer);
+        reject(err);
+      });
+      out.on('finish', () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        resolve();
+      });
       res.data.pipe(out);
     });
     // rename 到最终路径（Windows 下目标已存在时 rename 会失败，先删旧的）
     await fsp.unlink(targetAbs).catch(() => {});
     await fsp.rename(partPath, targetAbs);
   } catch (err) {
+    if (stallTimer) clearTimeout(stallTimer);
     await fsp.unlink(partPath).catch(() => {});
     throw err;
   }
