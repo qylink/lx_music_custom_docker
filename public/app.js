@@ -320,6 +320,15 @@ async function loadPlaylists() {
   });
 }
 
+// 把 {原因: 次数} 汇总成简短文案（最多 3 种）
+function fmtSkipReasons(reasons) {
+  const entries = Object.entries(reasons || {}).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return '';
+  const top = entries.slice(0, 3).map(([k, n]) => `${k} ×${n}`).join('，');
+  const more = entries.length > 3 ? ` 等 ${entries.length} 种` : '';
+  return top + more;
+}
+
 // 歌单卡片「下载全部」：服务端遍历整张歌单入队，已下载的自动跳过
 async function downloadAllOfPlaylist(pl, btn) {
   const sourceId = $('#matchSource').value;
@@ -340,12 +349,10 @@ async function downloadAllOfPlaylist(pl, btn) {
     const r = await api('POST', `/api/playlist/${pl.id}/download-all`, {
       sourceId, quality, fallbackSourceIds: fallbackAll,
     });
-    const reasons = r.skippedReasons
-      ? Object.entries(r.skippedReasons).map(([k, n]) => `${k} ×${n}`).join('，')
-      : '';
+    const reasons = fmtSkipReasons(r.skippedReasons);
     toast(
       `「${pl.name}」已入队 ${r.enqueued} / ${r.total}`
-      + (r.skipped ? `（跳过 ${r.skipped}：${reasons}）` : '')
+      + (r.skipped ? `（跳过 ${r.skipped}${reasons ? `：${reasons}` : ''}）` : '')
       + (r.errors ? `，失败 ${r.errors}` : ''),
       r.enqueued ? 'ok' : 'warn',
     );
@@ -636,7 +643,10 @@ $('#btnEnqueue').onclick = async () => {
     succ += items.filter((x) => !x.error && !x.skipped).length;
     const sk = items.filter((x) => x.skipped);
     skipped += sk.length;
-    sk.forEach((x) => { const k = x.reason || '未知原因'; skipReasons[k] = (skipReasons[k] || 0) + 1; });
+    sk.forEach((x) => {
+      const k = String(x.reason || '未知原因').replace(/\s*\(task#\d+\)/g, '');
+      skipReasons[k] = (skipReasons[k] || 0) + 1;
+    });
     errCount += items.filter((x) => x.error).length;
   };
 
@@ -667,7 +677,7 @@ $('#btnEnqueue').onclick = async () => {
   }
   try {
     const skipText = skipped
-      ? `（跳过 ${skipped}：${Object.entries(skipReasons).map(([k, n]) => `${k} ×${n}`).join('，')}）`
+      ? `（跳过 ${skipped}${fmtSkipReasons(skipReasons) ? `：${fmtSkipReasons(skipReasons)}` : ''}）`
       : '';
     toast(`已入队 ${succ} / ${targets.length}${skipText}${errCount ? `，失败 ${errCount}` : ''}${extra}`, 'ok');
     $$('.tab').forEach((x) => x.classList.remove('active'));

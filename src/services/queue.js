@@ -232,7 +232,8 @@ retryOne(taskRow) {
     const dup = songKey ? stmts.existingTaskBySongKey.get(songKey) : null;
     if (dup) {
       logger.info(`[queue] skip task「${song.name}」by ${downloader.joinArtists(song.artists)} (dup song_key=${songKey}, existing#${dup.id} ${dup.status})`);
-      return { id: null, targetRel: '', skipped: true, reason: `已在队列/完成 (task#${dup.id})` };
+      // reason 用归类后的短文案（便于前端按原因聚合统计），具体 task id 放 detail
+      return { id: null, targetRel: '', skipped: true, reason: '已在队列/完成', detail: `task#${dup.id}` };
     }
     const targetRel = downloader.buildTargetFile({
       artist: downloader.joinArtists(song.artists),

@@ -5,7 +5,7 @@ services:
     # 版本号与 package.json version 保持一致。改代码后需同步更新两处，再 build + up 生效。
     # 默认镜像走 Docker Hub；本地构建用 `docker compose up -d --build`（build 段）。
     # 私有仓库/局域网部署可在 .env 里设置 LX_IMAGE 覆盖。
-    image: ${LX_IMAGE:-qylinkdc/lx_music_custom_docker:1.6.2}
+    image: ${LX_IMAGE:-qylinkdc/lx_music_custom_docker:1.6.3}
     build: .
     container_name: ${APP_NAME:-lx-music-docker}
     restart: unless-stopped

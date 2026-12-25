@@ -197,7 +197,8 @@ async function playlistRoutes(fastify, deps = {}) {
     const skippedItems = results.filter((r) => r.skipped);
     const skippedReasons = {};
     skippedItems.forEach((r) => {
-      const k = r.reason || '未知原因';
+      // 归类统计：把 task#123 这类细节去掉，只按原因聚合
+      const k = String(r.reason || '未知原因').replace(/\s*\(task#\d+\)/g, '');
       skippedReasons[k] = (skippedReasons[k] || 0) + 1;
     });
 

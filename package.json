@@ -1,6 +1,6 @@
 {
   "name": "lx-music-docker",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "description": "洛雪音乐 Docker 版 - 在 NAS / 飞牛 OS 上导入网易云歌单、添加自定义音源、批量下载歌曲",
   "main": "src/server.js",
   "type": "commonjs",
